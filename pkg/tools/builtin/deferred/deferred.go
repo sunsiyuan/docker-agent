@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/docker/docker-agent/pkg/fuzzy"
 	"github.com/docker/docker-agent/pkg/tools"
+	"github.com/docker/docker-agent/pkg/tools/lifecycle"
 )
 
 const (
@@ -51,6 +53,7 @@ type deferredSource struct {
 	// listed stays false while the source is unavailable so it is retried.
 	snapshot []tools.Tool
 	listed   bool
+	listErr  error // why the last listing failed
 }
 
 func (s *deferredSource) defers(name string) bool {
@@ -119,9 +122,19 @@ func (d *ToolSet) snapshotPendingSources(ctx context.Context) {
 	d.mu.RUnlock()
 
 	for _, source := range pending {
+		// Listing would wait until a start in progress ends.
+		if startable, ok := tools.As[*tools.StartableToolSet](source.toolset); ok {
+			if _, inFlight := startable.TryState(); inFlight {
+				continue
+			}
+		}
+
 		allTools, err := source.toolset.Tools(ctx)
 		if err != nil {
 			slog.DebugContext(ctx, "Deferred source unavailable; skipping", "source", tools.DescribeToolSet(source.toolset), "error", err)
+			d.mu.Lock()
+			source.listErr = err
+			d.mu.Unlock()
 			continue
 		}
 
@@ -140,6 +153,21 @@ func (d *ToolSet) snapshotPendingSources(ctx context.Context) {
 		}
 		d.mu.Unlock()
 	}
+}
+
+// ListErrors explains why sources could not be listed. It leaves out those the
+// agent already reports: sources that did not start or are partly deferred.
+func (d *ToolSet) ListErrors() []error {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+
+	var errs []error
+	for _, source := range d.sources {
+		if source.deferAll && !source.listed && source.listErr != nil && !errors.Is(source.listErr, lifecycle.ErrNotStarted) {
+			errs = append(errs, fmt.Errorf("%s list failed: %w", tools.DescribeToolSet(source.toolset), source.listErr))
+		}
+	}
+	return errs
 }
 
 // deferredTools returns the deferred tools across all listed sources, first

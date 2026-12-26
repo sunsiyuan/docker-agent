@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"uuid"
 
@@ -20,6 +22,7 @@ import (
 	"github.com/docker/docker-agent/pkg/telemetry"
 	"github.com/docker/docker-agent/pkg/tools"
 	"github.com/docker/docker-agent/pkg/tools/builtin/backgroundjobs"
+	"github.com/docker/docker-agent/pkg/tools/builtin/deferred"
 )
 
 func (f *debugFlags) runDebugToolCommand(cmd *cobra.Command, args []string) (commandErr error) {
@@ -57,10 +60,7 @@ func (f *debugFlags) runDebugToolCommand(cmd *cobra.Command, args []string) (com
 	}
 
 	// Include deferred tools: activation would otherwise be lost between CLI calls.
-	available, err := a.ToolsWithCatalog(ctx)
-	for _, warning := range a.DrainWarnings() {
-		fmt.Fprintln(cmd.ErrOrStderr(), "Warning:", warning)
-	}
+	available, err := listDebugTools(ctx, cmd.ErrOrStderr(), a)
 	if err != nil {
 		return fmt.Errorf("listing tools for agent %q: %w", a.Name(), err)
 	}
@@ -142,6 +142,53 @@ func (f *debugFlags) runDebugToolCommand(cmd *cobra.Command, args []string) (com
 		return errors.Join(fmt.Errorf("tool %q returned an error for agent %q", args[1], a.Name()), postErr)
 	}
 	return postErr
+}
+
+// listDebugTools lists every tool of an agent, and reports on w the toolsets
+// that did not start. It starts them itself, because an agent does not warn
+// about those that are too slow or need an authorization.
+func listDebugTools(ctx context.Context, w io.Writer, a *agent.Agent) ([]tools.Tool, error) {
+	warn := func(warning string) {
+		fmt.Fprintf(w, "Warning: %s\n", escapeUnprintable("agent "+a.Name()+": "+warning))
+	}
+	ctx = tools.WithoutInteractivePrompts(ctx) // nobody can answer a login here
+	for _, start := range a.StartToolSets(ctx, tools.DefaultStartTimeout) {
+		outcome := <-start
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if outcome.Err != nil {
+			warn(fmt.Sprintf("%s did not start properly, its tools may be missing: %v", tools.DescribeToolSet(outcome.ToolSet), outcome.Err))
+		}
+	}
+	available, err := a.StartedToolsWithCatalog(tools.WithListTimeout(ctx, tools.DefaultStartTimeout))
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	for _, warning := range a.DrainWarnings() {
+		warn(warning)
+	}
+	for _, toolSet := range a.ToolSets() {
+		if deferredTools, ok := tools.As[*deferred.ToolSet](toolSet); ok {
+			for _, err := range deferredTools.ListErrors() {
+				warn(err.Error())
+			}
+		}
+	}
+	return available, err
+}
+
+// escapeUnprintable keeps text sent by a server from controlling the terminal.
+func escapeUnprintable(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if strconv.IsPrint(r) {
+			b.WriteRune(r)
+		} else {
+			b.WriteString(strings.Trim(strconv.QuoteRune(r), "'"))
+		}
+	}
+	return b.String()
 }
 
 func (f *debugFlags) debugToolHooksExecutor(a *agent.Agent, providers *provider.Registry) (*hooks.Executor, error) {

@@ -726,6 +726,44 @@ func (s *StartableToolSet) startLocked(ctx context.Context) (err error) {
 // StopIfStarted request, so a call may invoke — and block on — the
 // underlying Stop.
 func (s *StartableToolSet) Tools(ctx context.Context) ([]Tool, error) {
+	timeout, ok := ctx.Value(listTimeoutKey{}).(time.Duration)
+	if !ok {
+		return s.listTools(ctx)
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	type listing struct {
+		tools []Tool
+		err   error
+	}
+	done := make(chan listing, 1)
+	go func() {
+		ta, err := s.listTools(ctx)
+		done <- listing{ta, err}
+	}()
+	select {
+	case l := <-done:
+		return l.tools, l.err
+	case <-ctx.Done():
+		if s.mu.TryLock() {
+			s.listStreak.fail()
+			s.unlock()
+		}
+		return nil, ctx.Err()
+	}
+}
+
+type listTimeoutKey struct{}
+
+// WithListTimeout returns a context that limits how long each
+// StartableToolSet.Tools call waits, even for a toolset that ignores the
+// cancellation. Without it, the call waits for the underlying toolset.
+func WithListTimeout(ctx context.Context, timeout time.Duration) context.Context {
+	return context.WithValue(ctx, listTimeoutKey{}, timeout)
+}
+
+func (s *StartableToolSet) listTools(ctx context.Context) ([]Tool, error) {
 	s.listingMu.Lock()
 	if s.disposing {
 		s.listingMu.Unlock()
